@@ -99,6 +99,40 @@ def parse_json_body() -> tuple[Optional[Dict[str, Any]], Optional[tuple]]:
         )
     return data, None
 
+
+def normalize_context_payload(scope: str, context_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Backfill common identifiers so downstream routing is resilient to partial payloads."""
+    normalized = dict(payload)
+
+    if scope == "category":
+        normalized.setdefault("category_slug", context_id)
+        normalized.setdefault("id", context_id)
+    elif scope == "merchant":
+        normalized.setdefault("merchant_id", context_id)
+        normalized.setdefault("id", context_id)
+    elif scope == "customer":
+        normalized.setdefault("customer_id", context_id)
+        normalized.setdefault("id", context_id)
+    elif scope == "trigger":
+        normalized.setdefault("id", context_id)
+        nested_payload = normalized.get("payload", {})
+        if isinstance(nested_payload, dict):
+            normalized.setdefault("merchant_id", nested_payload.get("merchant_id"))
+            normalized.setdefault("customer_id", nested_payload.get("customer_id"))
+
+    return normalized
+
+
+def resolve_trigger(trigger_id: str) -> Optional[Dict[str, Any]]:
+    """Resolve a trigger by stored key or embedded id."""
+    if trigger_id in context_store.triggers:
+        return context_store.triggers[trigger_id]
+
+    for stored_trigger in context_store.triggers.values():
+        if stored_trigger.get("id") == trigger_id:
+            return stored_trigger
+    return None
+
 # ============================================================================
 # Core Composition Logic
 # ============================================================================
@@ -252,15 +286,17 @@ def receive_context():
                 "current_version": current_version
             }), 409
         
+        normalized_payload = normalize_context_payload(scope, context_id, payload)
+
         # Store context
         if scope == "category":
-            context_store.categories[context_id] = payload
+            context_store.categories[context_id] = normalized_payload
         elif scope == "merchant":
-            context_store.merchants[context_id] = payload
+            context_store.merchants[context_id] = normalized_payload
         elif scope == "customer":
-            context_store.customers[context_id] = payload
+            context_store.customers[context_id] = normalized_payload
         elif scope == "trigger":
-            context_store.triggers[context_id] = payload
+            context_store.triggers[context_id] = normalized_payload
         
         context_store.version_tracker[version_key] = version
         
@@ -311,25 +347,42 @@ def tick():
         
         actions = []
         
+        trigger_ids = available_triggers or list(context_store.triggers.keys())
+
         # Iterate over available triggers
-        for trigger_id in available_triggers:
-            if trigger_id not in context_store.triggers:
+        for trigger_id in trigger_ids:
+            trigger = resolve_trigger(trigger_id)
+            if not trigger:
+                continue
+
+            nested_payload = trigger.get("payload", {})
+            merchant_id = (
+                trigger.get("merchant_id")
+                or (nested_payload.get("merchant_id") if isinstance(nested_payload, dict) else None)
+            )
+
+            merchant_context = context_store.merchants.get(merchant_id)
+            if not merchant_context and len(context_store.merchants) == 1:
+                merchant_context = next(iter(context_store.merchants.values()))
+
+            if not merchant_context:
+                logger.info(f"Skipping trigger {trigger_id}: merchant context unavailable")
                 continue
             
-            trigger = context_store.triggers[trigger_id]
-            merchant_id = trigger.get("merchant_id")
+            category_slug = (
+                merchant_context.get("category_slug")
+                or merchant_context.get("category")
+                or merchant_context.get("vertical")
+            )
             
-            if not merchant_id or merchant_id not in context_store.merchants:
+            category_context = context_store.categories.get(category_slug)
+            if not category_context and len(context_store.categories) == 1:
+                category_context = next(iter(context_store.categories.values()))
+
+            if not category_context:
+                logger.info(f"Skipping trigger {trigger_id}: category context unavailable")
                 continue
-            
-            merchant_context = context_store.merchants[merchant_id]
-            category_slug = merchant_context.get("category_slug")
-            
-            if not category_slug or category_slug not in context_store.categories:
-                continue
-            
-            category_context = context_store.categories[category_slug]
-            
+
             # Compose message
             message = compose_message(merchant_context, category_context, trigger)
             
