@@ -16,33 +16,34 @@ That's it!
 Author: magicpin AI Challenge Team
 """
 
+import os
+
 # =============================================================================
 # ██████  CONFIGURATION - EDIT THIS SECTION ██████
 # =============================================================================
 
 # Your bot's URL (where your bot is running)
-BOT_URL = "https://magicpin-ai-challenge-0ri4.onrender.com"
+BOT_URL = os.getenv("BOT_URL", "https://magicpin-ai-challenge-0ri4.onrender.com")
 
 # Choose your LLM provider: "openai", "anthropic", "gemini", "deepseek", "groq", "ollama", "openrouter"
-LLM_PROVIDER = "ollama"
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama")
 
 # Your API key (paste your key here)
-LLM_API_KEY = ""  # <-- PUT YOUR API KEY HERE
+LLM_API_KEY = os.getenv("LLM_API_KEY", "")  # <-- PUT YOUR API KEY HERE
 
 # Model to use (leave empty for default, or specify like "gpt-4o", "claude-3-5-sonnet-20241022", etc.)
-LLM_MODEL = "phi3:latest"  # <-- Optional: specify model or leave empty for default
+LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5:0.5b")  # <-- Optional: specify model or leave empty for default
 
 # For Ollama only: local server URL
-OLLAMA_URL = "http://localhost:11434"
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 
 # Which test to run by default
-TEST_SCENARIO = "all"
+TEST_SCENARIO = os.getenv("TEST_SCENARIO", "all")
 
 # =============================================================================
 # ██████  END OF CONFIGURATION - DON'T EDIT BELOW THIS LINE ██████
 # =============================================================================
 
-import os
 import sys
 import json
 import time
@@ -922,34 +923,40 @@ class JudgeSimulator:
 def main():
     print_header("magicpin AI Challenge — LLM Judge")
 
+    llm_required_scenarios = {"phase2_short", "full_evaluation"}
+    llm_required = TEST_SCENARIO in llm_required_scenarios
+
     # Validate configuration
-    if LLM_PROVIDER != "ollama" and not LLM_API_KEY:
+    if llm_required and LLM_PROVIDER != "ollama" and not LLM_API_KEY:
         print_fail("LLM_API_KEY is not set!")
         print_info("Edit the CONFIGURATION section at the top of this file")
         print_info("Set your API key for your chosen provider")
         sys.exit(1)
 
     # Create LLM provider
-    try:
-        llm = create_provider()
-        print_info(f"LLM Provider: {llm.name()}")
-    except Exception as e:
-        print_fail(f"Failed to create LLM provider: {e}")
-        sys.exit(1)
-
-    # Test LLM connection
-    print_info("Testing LLM connection...")
-    try:
-        test_response = llm.complete("Say 'ready' if you can hear me.", "You are a test assistant.")
-        if test_response:
-            print_success("LLM connected successfully")
-        else:
-            print_fail("LLM returned empty response")
+    llm = None
+    if llm_required:
+        try:
+            llm = create_provider()
+            print_info(f"LLM Provider: {llm.name()}")
+        except Exception as e:
+            print_fail(f"Failed to create LLM provider: {e}")
             sys.exit(1)
-    except Exception as e:
-        print_fail(f"LLM connection failed: {e}")
-        print_info("Check your API key and internet connection")
-        sys.exit(1)
+        print_info("Testing LLM connection...")
+        try:
+            test_response = llm.complete("Say 'ready' if you can hear me.", "You are a test assistant.")
+            if test_response:
+                print_success("LLM connected successfully")
+            else:
+                print_fail("LLM returned empty response")
+                sys.exit(1)
+        except Exception as e:
+            print_fail(f"LLM connection failed: {e}")
+            print_info("Check your API key and internet connection")
+            sys.exit(1)
+    else:
+        print_warn(f"Skipping LLM setup for scenario '{TEST_SCENARIO}' (not required for this harness path)")
+        llm = OllamaProvider(LLM_MODEL, OLLAMA_URL)
 
     # Run the judge
     judge = JudgeSimulator(llm)
