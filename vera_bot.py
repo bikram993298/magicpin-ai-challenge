@@ -12,7 +12,7 @@ Endpoints:
 """
 
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List
 import hashlib
@@ -43,6 +43,8 @@ class ContextStore:
     conversations: Dict[str, List[Dict[str, Any]]] = None
     version_tracker: Dict[str, int] = None
     merchant_reply_state: Dict[str, Dict[str, Any]] = None
+    conversation_index: Dict[str, Dict[str, Any]] = None
+    sent_suppressions: Dict[str, str] = None
     
     def __post_init__(self):
         if self.categories is None:
@@ -59,6 +61,10 @@ class ContextStore:
             self.version_tracker = {}
         if self.merchant_reply_state is None:
             self.merchant_reply_state = {}
+        if self.conversation_index is None:
+            self.conversation_index = {}
+        if self.sent_suppressions is None:
+            self.sent_suppressions = {}
 
 # Global state
 context_store = ContextStore()
@@ -144,6 +150,64 @@ def resolve_trigger(trigger_id: str) -> Optional[Dict[str, Any]]:
         if stored_trigger.get("id") == trigger_id:
             return stored_trigger
     return None
+
+
+def parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
+    if not value or not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    if not normalized:
+        return None
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def is_trigger_expired(trigger: Dict[str, Any], now_iso: Optional[str]) -> bool:
+    expires_at = parse_iso_datetime(trigger.get("expires_at"))
+    now_dt = parse_iso_datetime(now_iso) or datetime.now(timezone.utc)
+    return bool(expires_at and now_dt > expires_at)
+
+
+def remember_conversation(conversation_id: str, merchant_id: Optional[str], customer_id: Optional[str], trigger_id: Optional[str]) -> None:
+    context_store.conversation_index[conversation_id] = {
+        "merchant_id": merchant_id,
+        "customer_id": customer_id,
+        "trigger_id": trigger_id,
+    }
+
+
+def infer_conversation_participants(conversation_id: str, merchant_id: Optional[str], customer_id: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    convo_meta = context_store.conversation_index.get(conversation_id, {})
+    resolved_merchant_id = merchant_id or convo_meta.get("merchant_id")
+    resolved_customer_id = customer_id or convo_meta.get("customer_id")
+    return resolved_merchant_id, resolved_customer_id
+
+
+def suppression_key_for_trigger(trigger: Optional[Dict[str, Any]], merchant_id: Optional[str], customer_id: Optional[str]) -> Optional[str]:
+    if not trigger:
+        return None
+    base_key = trigger.get("suppression_key") or trigger.get("id") or "default"
+    target_id = customer_id or merchant_id or "unknown"
+    return f"{base_key}:{target_id}"
+
+
+def build_template_fields(trigger: Optional[Dict[str, Any]], merchant_context: Dict[str, Any], customer_context: Optional[Dict[str, Any]] = None) -> tuple[str, List[str]]:
+    trigger_kind = (trigger or {}).get("kind") or "generic"
+    template_name = f"vera_{trigger_kind}_v1"
+    params = [
+        merchant_display_name(merchant_context, merchant_context.get("category_slug", "")),
+        merchant_context.get("identity", {}).get("name", "Partner"),
+    ]
+    if customer_context:
+        params.append(customer_context.get("identity", {}).get("name", "Customer"))
+    return template_name, params[:3]
 
 
 def get_reply_text(data: Dict[str, Any]) -> str:
@@ -456,6 +520,72 @@ def build_goal_followup(merchant_context: Optional[Dict[str, Any]], goal: str) -
 
     return "Done. I can turn that goal into a concrete next step. Want the draft now?"
 
+
+def build_customer_trigger_message(
+    merchant_context: Dict[str, Any],
+    customer_context: Optional[Dict[str, Any]],
+    trigger: Dict[str, Any],
+) -> tuple[str, str]:
+    category_slug = merchant_context.get("category_slug", "")
+    intro = category_salutation(merchant_context, category_slug)
+    payload = trigger.get("payload", {}) if trigger else {}
+    trigger_kind = trigger.get("kind") if trigger else None
+    customer_name = (customer_context or {}).get("identity", {}).get("name", "this customer")
+
+    if trigger_kind == "recall_due":
+        slots = payload.get("available_slots", [])
+        slot_label = slots[0].get("label") if slots else "this week"
+        body = (
+            f"{intro}\n\n"
+            f"{customer_name} is due for {payload.get('service_due', 'a recall')} on {payload.get('due_date', 'schedule review')}."
+            f" You already have an opening at {slot_label}."
+            f"\n\nWant a ready-to-send reminder in your tone?"
+        )
+        return body, "draft_reminder"
+
+    if trigger_kind == "wedding_package_followup":
+        body = (
+            f"{intro}\n\n"
+            f"{customer_name}'s wedding is in {payload.get('days_to_wedding', '?')} days and her next best step is {payload.get('next_step_window_open', 'follow-up planning').replace('_', ' ')}."
+            f"\n\nWant a warm follow-up draft for WhatsApp?"
+        )
+        return body, "draft_followup"
+
+    if trigger_kind == "customer_lapsed_hard":
+        body = (
+            f"{intro}\n\n"
+            f"{customer_name} has been inactive for {payload.get('days_since_last_visit', '?')} days after focusing on {payload.get('previous_focus', 'their goal')}."
+            f"\n\nWant a comeback offer that feels personal, not salesy?"
+        )
+        return body, "winback_customer"
+
+    if trigger_kind == "trial_followup":
+        options = payload.get("next_session_options", [])
+        option_label = options[0].get("label") if options else "the next session"
+        body = (
+            f"{intro}\n\n"
+            f"{customer_name} completed a trial on {payload.get('trial_date', 'recently')} and your best follow-up window is now."
+            f" The next opening is {option_label}."
+            f"\n\nWant a short conversion message drafted now?"
+        )
+        return body, "convert_trial"
+
+    if trigger_kind == "chronic_refill_due":
+        molecules = ", ".join(payload.get("molecule_list", [])[:3]) or "repeat medicines"
+        body = (
+            f"{intro}\n\n"
+            f"{customer_name} is likely due for a refill on {molecules} by {payload.get('stock_runs_out_iso', 'soon')}."
+            f"\n\nWant a precise reminder draft with delivery mention?"
+        )
+        return body, "refill_reminder"
+
+    body = (
+        f"{intro}\n\n"
+        f"There is a live customer follow-up opportunity for {customer_name}."
+        f"\n\nWant me to draft the next message?"
+    )
+    return body, "draft_now"
+
 # ============================================================================
 # Core Composition Logic
 # ============================================================================
@@ -484,8 +614,11 @@ def compose_message(merchant_context: Dict, category_context: Dict,
     intro = category_salutation(merchant_context, category_slug)
     message_body = ""
     cta = "open_ended"
+    send_customer_id = customer_context.get("customer_id") if customer_context else trigger.get("customer_id") if trigger else None
 
-    if trigger_kind in ["research_digest", "regulation_change", "cde_opportunity"]:
+    if trigger and trigger.get("scope") == "customer":
+        message_body, cta = build_customer_trigger_message(merchant_context, customer_context, trigger)
+    elif trigger_kind in ["research_digest", "regulation_change", "cde_opportunity"]:
         item_id = payload.get("top_item_id") or payload.get("digest_item_id")
         digest_item = get_digest_item(category_context, item_id) if item_id else None
         if digest_item:
@@ -659,12 +792,12 @@ def compose_message(merchant_context: Dict, category_context: Dict,
     return {
         "conversation_id": f"conv_{hashlib.md5(f'{merchant_id}_{datetime.utcnow().isoformat()}'.encode()).hexdigest()[:8]}",
         "merchant_id": merchant_id,
-        "customer_id": None,
+        "customer_id": send_customer_id,
         "send_as": "vera",
         "trigger_id": trigger_id,
         "body": message_body,
         "cta": cta,
-        "suppression_key": f"{trigger.get('suppression_key', 'default')}:{merchant_id}" if trigger else None,
+        "suppression_key": suppression_key_for_trigger(trigger, merchant_id, send_customer_id),
         "rationale": f"Deterministic flow: trigger={trigger.get('kind') if trigger else 'none'}, merchant in {category_slug}, signal in context"
     }
 
@@ -728,13 +861,21 @@ def receive_context():
         # Version tracking for idempotency
         version_key = f"{scope}:{context_id}"
         current_version = context_store.version_tracker.get(version_key, 0)
-        
-        if version <= current_version:
+
+        if version < current_version:
             return jsonify({
                 "accepted": False,
                 "reason": "stale_version",
                 "current_version": current_version
             }), 409
+
+        if version == current_version:
+            logger.info(f"Context replay accepted as no-op: {scope}/{context_id} v{version}")
+            return jsonify({
+                "accepted": True,
+                "ack_id": f"ack_{context_id}_v{version}",
+                "stored_at": datetime.utcnow().isoformat() + "Z"
+            }), 200
         
         normalized_payload = normalize_context_payload(scope, context_id, payload)
 
@@ -801,14 +942,23 @@ def tick():
 
         # Iterate over available triggers
         for trigger_id in trigger_ids:
+            if len(actions) >= 20:
+                break
             trigger = resolve_trigger(trigger_id)
             if not trigger:
+                continue
+            if is_trigger_expired(trigger, now):
+                logger.info(f"Skipping trigger {trigger_id}: expired")
                 continue
 
             nested_payload = trigger.get("payload", {})
             merchant_id = (
                 trigger.get("merchant_id")
                 or (nested_payload.get("merchant_id") if isinstance(nested_payload, dict) else None)
+            )
+            customer_id = (
+                trigger.get("customer_id")
+                or (nested_payload.get("customer_id") if isinstance(nested_payload, dict) else None)
             )
 
             merchant_context = context_store.merchants.get(merchant_id)
@@ -833,8 +983,24 @@ def tick():
                 logger.info(f"Skipping trigger {trigger_id}: category context unavailable")
                 continue
 
+            customer_context = context_store.customers.get(customer_id) if customer_id else None
+            if trigger.get("scope") == "customer" and customer_id and not customer_context:
+                logger.info(f"Skipping trigger {trigger_id}: customer context unavailable")
+                continue
+
+            merchant_state = get_merchant_state(merchant_id)
+            if merchant_state.get("opted_out"):
+                logger.info(f"Skipping trigger {trigger_id}: merchant opted out")
+                continue
+
+            suppression_key = suppression_key_for_trigger(trigger, merchant_id, customer_id)
+            if suppression_key and suppression_key in context_store.sent_suppressions:
+                logger.info(f"Skipping trigger {trigger_id}: suppression already sent")
+                continue
+
             # Compose message
-            message = compose_message(merchant_context, category_context, trigger)
+            message = compose_message(merchant_context, category_context, trigger, customer_context)
+            template_name, template_params = build_template_fields(trigger, merchant_context, customer_context)
             
             actions.append({
                 "conversation_id": message.get("conversation_id"),
@@ -842,6 +1008,8 @@ def tick():
                 "customer_id": message.get("customer_id"),
                 "send_as": message.get("send_as"),
                 "trigger_id": message.get("trigger_id"),
+                "template_name": template_name,
+                "template_params": template_params,
                 "body": message.get("body"),
                 "cta": message.get("cta"),
                 "suppression_key": message.get("suppression_key"),
@@ -859,6 +1027,9 @@ def tick():
                 "timestamp": now,
                 "cta": message.get("cta")
             })
+            remember_conversation(conversation_id, message.get("merchant_id"), message.get("customer_id"), message.get("trigger_id"))
+            if suppression_key:
+                context_store.sent_suppressions[suppression_key] = conversation_id
         
         logger.info(f"Tick at {now}: generated {len(actions)} actions")
         
@@ -886,8 +1057,14 @@ def reply():
         conversation_id = data.get("conversation_id")
         message_body = get_reply_text(data)
         sender = get_sender_role(data)
-        merchant_id = str(data.get("merchant_id") or "unknown_merchant")
+        merchant_id, customer_id = infer_conversation_participants(
+            str(conversation_id or ""),
+            data.get("merchant_id"),
+            data.get("customer_id"),
+        )
+        merchant_id = str(merchant_id or "unknown_merchant")
         merchant_context = context_store.merchants.get(merchant_id, {})
+        customer_context = context_store.customers.get(customer_id, {}) if customer_id else {}
         
         if not conversation_id:
             return jsonify({
@@ -905,6 +1082,7 @@ def reply():
         # Find or create conversation
         if conversation_id not in context_store.conversations:
             context_store.conversations[conversation_id] = []
+        remember_conversation(conversation_id, merchant_id, customer_id, data.get("trigger_id"))
         
         # Store incoming message
         context_store.conversations[conversation_id].append({
@@ -917,6 +1095,7 @@ def reply():
         response_body = ""
         action = "send"
         wait_seconds = None
+        rationale = "Acknowledged the latest turn and advanced the conversation safely."
         merchant_state = get_merchant_state(merchant_id)
         
         if sender == "merchant":
@@ -924,22 +1103,26 @@ def reply():
                 response_body = "Understood. We won't message you again."
                 cta = "stop"
                 action = "end"
+                rationale = "Merchant had already opted out, so the conversation is closed."
             elif is_hostile_or_opt_out(message_body):
                 merchant_state["opted_out"] = True
                 response_body = "Sorry about that. We won't message you again."
                 cta = "stop"
                 action = "end"
+                rationale = "Detected hostility or opt-out intent and exited gracefully."
             elif is_auto_reply(message_body):
                 merchant_state["auto_reply_count"] = merchant_state.get("auto_reply_count", 0) + 1
                 if merchant_state["auto_reply_count"] >= 2:
                     response_body = "Thanks. This looks like an auto-reply, so we'll stop here for now."
                     cta = "stop"
                     action = "end"
+                    rationale = "Repeated auto-reply pattern detected, so Vera stops to avoid wasting turns."
                 else:
                     response_body = "Thanks. This looks automated, so we'll wait before following up."
                     cta = "wait"
                     action = "wait"
                     wait_seconds = 86400
+                    rationale = "First auto-reply detected, so Vera backs off for a day."
             elif is_commitment_signal(message_body):
                 merchant_state["auto_reply_count"] = 0
                 response_body = (
@@ -948,41 +1131,50 @@ def reply():
                 )
                 cta = "action_required"
                 action = "send"
+                rationale = "Merchant showed commitment, so Vera switched from qualifying to action selection."
             elif "help" in message_body.lower() or "how" in message_body.lower():
                 merchant_state["auto_reply_count"] = 0
                 response_body = "Happy to help. Tell me whether you want help with offers, ratings, profile visibility, or customer retention."
                 cta = "open_ended"
                 action = "send"
+                rationale = "Merchant asked for help, so Vera narrowed the response into practical support areas."
             elif "1" == message_body.strip():
                 merchant_state["auto_reply_count"] = 0
                 response_body = build_goal_followup(merchant_context, "bookings")
                 cta = "proceed"
                 action = "send"
+                rationale = "Merchant selected bookings, so Vera moved to a bookings-focused next step."
             elif "2" == message_body.strip():
                 merchant_state["auto_reply_count"] = 0
                 response_body = build_goal_followup(merchant_context, "ratings")
                 cta = "proceed"
                 action = "send"
+                rationale = "Merchant selected ratings, so Vera moved to a ratings-focused next step."
             elif "3" == message_body.strip():
                 merchant_state["auto_reply_count"] = 0
                 response_body = build_goal_followup(merchant_context, "insights")
                 cta = "proceed"
                 action = "send"
+                rationale = "Merchant selected insights, so Vera moved to a measurement-focused next step."
             elif "join" in message_body.lower() or "interested" in message_body.lower():
                 merchant_state["auto_reply_count"] = 0
                 response_body = "Done. Next, confirm the outcome you want first: more bookings, higher ratings, or better customer insights."
                 cta = "skip"
                 action = "send"
+                rationale = "Interest signal detected, so Vera advanced to outcome selection."
             else:
                 merchant_state["auto_reply_count"] = 0
                 response_body = "Got it. Share your goal or ask for an offer, rating, or campaign draft, and I'll help with the next step."
                 cta = "open_ended"
                 action = "send"
+                rationale = "Fallback merchant reply: keep the conversation useful without over-qualifying."
         
         else:  # customer
-            response_body = f"Thank you for your interest. I'll connect you with the merchant to answer: {message_body}"
+            customer_name = customer_context.get("identity", {}).get("name", "the customer")
+            response_body = f"Thank you for your interest, {customer_name}. I'll connect you with the merchant to answer: {message_body}"
             cta = "merchant_review"
             action = "send"
+            rationale = "Customer question acknowledged and routed back to the merchant side."
         
         # Store Vera's response
         context_store.conversations[conversation_id].append({
@@ -999,9 +1191,11 @@ def reply():
             "accepted": True,
             "conversation_id": conversation_id,
             "merchant_id": merchant_id,
+            "customer_id": customer_id,
             "body": response_body,
             "cta": cta,
             "action": action,
+            "rationale": rationale,
             "stored_at": datetime.utcnow().isoformat() + "Z"
         }
 
