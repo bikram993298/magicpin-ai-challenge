@@ -42,6 +42,7 @@ class ContextStore:
     triggers: Dict[str, Dict[str, Any]] = None
     conversations: Dict[str, List[Dict[str, Any]]] = None
     version_tracker: Dict[str, int] = None
+    merchant_reply_state: Dict[str, Dict[str, Any]] = None
     
     def __post_init__(self):
         if self.categories is None:
@@ -56,22 +57,33 @@ class ContextStore:
             self.conversations = {}
         if self.version_tracker is None:
             self.version_tracker = {}
+        if self.merchant_reply_state is None:
+            self.merchant_reply_state = {}
 
 # Global state
 context_store = ContextStore()
 start_time = datetime.utcnow()
 
-TEAM_NAME = os.getenv("TEAM_NAME", "Bikram")
+def env_or_default(name: str, default: str, placeholders: Optional[List[str]] = None) -> str:
+    value = os.getenv(name, "").strip()
+    blocked = {item.strip().lower() for item in (placeholders or [])}
+    if not value or value.lower() in blocked:
+        return default
+    return value
+
+
+TEAM_NAME = env_or_default("TEAM_NAME", "Bikram", ["Your Team Name"])
 TEAM_MEMBERS = [
     member.strip()
-    for member in os.getenv("TEAM_MEMBERS", "Bikram Barman").split(",")
+    for member in env_or_default("TEAM_MEMBERS", "Bikram Barman", ["Member1,Member2"]).split(",")
     if member.strip()
 ]
-MODEL_NAME = os.getenv("MODEL", "deterministic-rules")
-CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "your-email@example.com")
-APPROACH = os.getenv(
+MODEL_NAME = env_or_default("MODEL", "deterministic-rules", ["claude-opus-4-7"])
+CONTACT_EMAIL = env_or_default("CONTACT_EMAIL", "bikrambarmaniiit@example.com", ["your-email@example.com"])
+APPROACH = env_or_default(
     "APPROACH",
     "Deterministic composition with context-aware routing",
+    ["Deterministic composition with context routing"],
 )
 APP_VERSION = os.getenv("APP_VERSION", "1.0.1")
 
@@ -132,6 +144,74 @@ def resolve_trigger(trigger_id: str) -> Optional[Dict[str, Any]]:
         if stored_trigger.get("id") == trigger_id:
             return stored_trigger
     return None
+
+
+def get_reply_text(data: Dict[str, Any]) -> str:
+    return str(data.get("body") or data.get("message") or "").strip()
+
+
+def get_sender_role(data: Dict[str, Any]) -> str:
+    sender = data.get("sender") or data.get("from_role") or "merchant"
+    return str(sender).strip().lower()
+
+
+def is_auto_reply(message_body: str) -> bool:
+    auto_reply_keywords = [
+        "thank you for contacting",
+        "our team will respond shortly",
+        "we will get back",
+        "out of office",
+        "away from",
+        "auto reply",
+        "auto-reply",
+        "do not reply",
+    ]
+    lower_body = message_body.lower()
+    return any(keyword in lower_body for keyword in auto_reply_keywords)
+
+
+def is_hostile_or_opt_out(message_body: str) -> bool:
+    hostile_keywords = [
+        "stop messaging me",
+        "stop messaging",
+        "stop",
+        "spam",
+        "useless",
+        "not interested",
+        "unsubscribe",
+        "leave me alone",
+        "don't message",
+        "do not message",
+    ]
+    lower_body = message_body.lower()
+    return any(keyword in lower_body for keyword in hostile_keywords)
+
+
+def is_commitment_signal(message_body: str) -> bool:
+    commitment_keywords = [
+        "let's do it",
+        "lets do it",
+        "what's next",
+        "whats next",
+        "next step",
+        "interested",
+        "join",
+        "sign me up",
+        "go ahead",
+        "proceed",
+        "do it",
+    ]
+    lower_body = message_body.lower()
+    return any(keyword in lower_body for keyword in commitment_keywords)
+
+
+def get_merchant_state(merchant_id: str) -> Dict[str, Any]:
+    if merchant_id not in context_store.merchant_reply_state:
+        context_store.merchant_reply_state[merchant_id] = {
+            "auto_reply_count": 0,
+            "opted_out": False,
+        }
+    return context_store.merchant_reply_state[merchant_id]
 
 # ============================================================================
 # Core Composition Logic
@@ -434,8 +514,9 @@ def reply():
         if error:
             return error
         conversation_id = data.get("conversation_id")
-        message_body = str(data.get("body", ""))
-        sender = data.get("sender", "merchant")  # "merchant" or "customer"
+        message_body = get_reply_text(data)
+        sender = get_sender_role(data)
+        merchant_id = str(data.get("merchant_id") or "unknown_merchant")
         
         if not conversation_id:
             return jsonify({
@@ -463,44 +544,100 @@ def reply():
         
         # Deterministic response logic
         response_body = ""
+        action = "send"
+        wait_seconds = None
+        merchant_state = get_merchant_state(merchant_id)
         
-        # Auto-reply detection (40-70% of merchant replies are auto-replies)
         if sender == "merchant":
-            auto_reply_keywords = ["thank you for contacting", "we will get back", "out of office", "away from"]
-            if any(keyword in message_body.lower() for keyword in auto_reply_keywords):
-                response_body = "Note: Auto-reply detected. Routing to team."
-                cta = "skip"
-            elif "join" in message_body.lower() or "interested" in message_body.lower():
-                response_body = "Great! Let's get you started. What's your main goal—more bookings, higher ratings, or better customer insights?"
+            if merchant_state.get("opted_out"):
+                response_body = "Understood. We won't message you again."
+                cta = "stop"
+                action = "end"
+            elif is_hostile_or_opt_out(message_body):
+                merchant_state["opted_out"] = True
+                response_body = "Sorry about that. We won't message you again."
+                cta = "stop"
+                action = "end"
+            elif is_auto_reply(message_body):
+                merchant_state["auto_reply_count"] = merchant_state.get("auto_reply_count", 0) + 1
+                if merchant_state["auto_reply_count"] >= 2:
+                    response_body = "Thanks. This looks like an auto-reply, so we'll stop here for now."
+                    cta = "stop"
+                    action = "end"
+                else:
+                    response_body = "Thanks. This looks automated, so we'll wait before following up."
+                    cta = "wait"
+                    action = "wait"
+                    wait_seconds = 86400
+            elif is_commitment_signal(message_body):
+                merchant_state["auto_reply_count"] = 0
+                response_body = (
+                    "Done. Next, reply with 1 for more bookings, 2 for higher ratings, "
+                    "or 3 for better customer insights, and I'll tailor the plan."
+                )
                 cta = "action_required"
+                action = "send"
             elif "help" in message_body.lower() or "how" in message_body.lower():
-                response_body = "Happy to help! Send me a specific question about your profile, offers, or campaigns."
+                merchant_state["auto_reply_count"] = 0
+                response_body = "Happy to help. Tell me whether you want help with offers, ratings, or profile optimization."
                 cta = "open_ended"
+                action = "send"
+            elif "1" == message_body.strip():
+                merchant_state["auto_reply_count"] = 0
+                response_body = "Done. Start with a time-bound offer this week and refresh your top post today. Want me to draft the offer copy next?"
+                cta = "proceed"
+                action = "send"
+            elif "2" == message_body.strip():
+                merchant_state["auto_reply_count"] = 0
+                response_body = "Done. Let's focus on recent-review replies and one service highlight. Want a ready-to-send reply template next?"
+                cta = "proceed"
+                action = "send"
+            elif "3" == message_body.strip():
+                merchant_state["auto_reply_count"] = 0
+                response_body = "Done. We'll start with one audience segment and one campaign idea. Want the draft plan now?"
+                cta = "proceed"
+                action = "send"
+            elif "join" in message_body.lower() or "interested" in message_body.lower():
+                merchant_state["auto_reply_count"] = 0
+                response_body = "Done. Next, confirm your goal: more bookings, higher ratings, or better customer insights."
+                cta = "skip"
+                action = "send"
             else:
-                response_body = "Got it! This helps us personalize better. Anything else?"
+                merchant_state["auto_reply_count"] = 0
+                response_body = "Got it. Share your goal or ask for an offer, rating, or campaign draft, and I'll help with the next step."
                 cta = "open_ended"
+                action = "send"
         
         else:  # customer
             response_body = f"Thank you for your interest. I'll connect you with the merchant to answer: {message_body}"
             cta = "merchant_review"
+            action = "send"
         
         # Store Vera's response
         context_store.conversations[conversation_id].append({
             "role": "vera",
             "body": response_body,
             "timestamp": datetime.utcnow().isoformat() + "Z",
-            "cta": cta
+            "cta": cta,
+            "action": action
         })
         
         logger.info(f"Reply to {conversation_id} from {sender}")
-        
-        return jsonify({
+
+        response_payload = {
             "accepted": True,
             "conversation_id": conversation_id,
+            "merchant_id": merchant_id,
             "body": response_body,
             "cta": cta,
+            "action": action,
             "stored_at": datetime.utcnow().isoformat() + "Z"
-        }), 200
+        }
+
+        if wait_seconds is not None:
+            response_payload["wait_seconds"] = wait_seconds
+
+        return jsonify(response_payload), 200
         
     except Exception as e:
         logger.error(f"Error in /v1/reply: {str(e)}")
