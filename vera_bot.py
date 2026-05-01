@@ -213,6 +213,249 @@ def get_merchant_state(merchant_id: str) -> Dict[str, Any]:
         }
     return context_store.merchant_reply_state[merchant_id]
 
+
+def format_pct(value: Optional[float], digits: int = 0) -> str:
+    if value is None:
+        return "?"
+    return f"{value * 100:.{digits}f}%"
+
+
+def format_delta(value: Optional[float], digits: int = 0) -> str:
+    if value is None:
+        return "?"
+    sign = "+" if value >= 0 else ""
+    return f"{sign}{value * 100:.{digits}f}%"
+
+
+def first_active_offer(merchant_context: Dict) -> Optional[Dict[str, Any]]:
+    for offer in merchant_context.get("offers", []):
+        if offer.get("status") == "active":
+            return offer
+    return None
+
+
+def review_theme_summary(merchant_context: Dict) -> Optional[Dict[str, Any]]:
+    themes = merchant_context.get("review_themes", [])
+    if not themes:
+        return None
+    ranked = sorted(themes, key=lambda item: item.get("occurrences_30d", 0), reverse=True)
+    return ranked[0]
+
+
+def category_voice_label(category_slug: str) -> str:
+    labels = {
+        "dentists": "clinical",
+        "salons": "warm",
+        "restaurants": "operator",
+        "gyms": "coach",
+        "pharmacies": "precise",
+    }
+    return labels.get(category_slug, "practical")
+
+
+def merchant_display_name(merchant_context: Dict, category_slug: str) -> str:
+    owner_name = merchant_context.get("identity", {}).get("owner_first_name", "")
+    merchant_name = merchant_context.get("identity", {}).get("name", "Partner")
+    if category_slug == "dentists" and owner_name:
+        return f"Dr. {owner_name}"
+    if owner_name:
+        return owner_name
+    return merchant_name
+
+
+def category_salutation(merchant_context: Dict, category_slug: str) -> str:
+    merchant_name = merchant_context.get("identity", {}).get("name", "Partner")
+    display_name = merchant_display_name(merchant_context, category_slug)
+    if category_slug == "dentists":
+        return f"Hi {display_name},"
+    if category_slug == "restaurants":
+        return f"Hi {display_name},"
+    if category_slug == "pharmacies":
+        return f"Hi {display_name},"
+    if category_slug == "salons":
+        return f"Hi {display_name},"
+    if category_slug == "gyms":
+        return f"Hi {display_name},"
+    return f"Hi {merchant_name},"
+
+
+def get_peer_stats(category_context: Dict) -> Dict[str, Any]:
+    return category_context.get("peer_stats", {})
+
+
+def get_digest_item(category_context: Dict, item_id: str) -> Optional[Dict[str, Any]]:
+    for item in category_context.get("digest", []):
+        if item.get("id") == item_id:
+            return item
+    return None
+
+
+def offer_recommendation(merchant_context: Dict, category_context: Dict) -> Optional[Dict[str, Any]]:
+    active_offer = first_active_offer(merchant_context)
+    if active_offer:
+        return active_offer
+
+    catalog = category_context.get("offer_catalog", [])
+    if not catalog:
+        return None
+
+    signals = merchant_context.get("signals", [])
+    if "no_active_offers" in signals:
+        return catalog[0]
+
+    category_slug = merchant_context.get("category_slug")
+    preferences = {
+        "dentists": "new_user",
+        "salons": "new_user",
+        "restaurants": "new_user",
+        "gyms": "free_trial",
+        "pharmacies": "repeat_user",
+    }
+    desired = preferences.get(category_slug)
+    for item in catalog:
+        if item.get("type") == desired or item.get("audience") == desired:
+            return item
+    return catalog[0]
+
+
+def build_perf_fact(merchant_context: Dict, category_context: Dict) -> str:
+    perf = merchant_context.get("performance", {})
+    peer = get_peer_stats(category_context)
+    locality = merchant_context.get("identity", {}).get("locality", "your area")
+    facts = []
+    ctr = perf.get("ctr")
+    peer_ctr = peer.get("avg_ctr")
+    calls = perf.get("calls")
+    peer_calls = peer.get("avg_calls_30d")
+    views = perf.get("views")
+    peer_views = peer.get("avg_views_30d")
+    if ctr is not None and peer_ctr is not None:
+        facts.append(f"CTR is {format_pct(ctr, 1)} vs {format_pct(peer_ctr, 1)} peer median in {locality}")
+    if calls is not None and peer_calls is not None:
+        facts.append(f"calls are {calls} vs peer {peer_calls} in the last 30 days")
+    if views is not None and peer_views is not None:
+        facts.append(f"views are {views} vs peer {peer_views}")
+    return facts[0] if facts else "performance has room to improve this week"
+
+
+def build_signal_fact(merchant_context: Dict) -> Optional[str]:
+    signals = merchant_context.get("signals", [])
+    conversation_history = merchant_context.get("conversation_history", [])
+    if "stale_posts:22d" in signals:
+        return "your last GBP post is 22 days old"
+    if any(signal.startswith("renewal_due_soon:") for signal in signals):
+        days = next(signal.split(":")[1].replace("d", "") for signal in signals if signal.startswith("renewal_due_soon:"))
+        return f"your plan renews in {days} days"
+    if "unverified_gbp" in signals:
+        return "your profile is still unverified"
+    if "perf_dip_severe" in signals:
+        return "performance dipped sharply in the last 7 days"
+    if "engaged_in_last_48h" in signals or "engaged_in_last_24h" in signals:
+        return "you already engaged with Vera recently, so this is a good moment to act"
+    if conversation_history:
+        last_merchant_message = next((item.get("body") for item in reversed(conversation_history) if item.get("from") == "merchant"), None)
+        if last_merchant_message:
+            return f"your last message was: \"{last_merchant_message[:70]}\""
+    return None
+
+
+def build_default_message(merchant_context: Dict, category_context: Dict) -> tuple[str, str]:
+    category_slug = merchant_context.get("category_slug")
+    merchant_name = merchant_context.get("identity", {}).get("name", "Partner")
+    locality = merchant_context.get("identity", {}).get("locality", "your area")
+    active_offer = first_active_offer(merchant_context)
+    perf_fact = build_perf_fact(merchant_context, category_context)
+    signal_fact = build_signal_fact(merchant_context)
+    review_theme = review_theme_summary(merchant_context)
+    intro = category_salutation(merchant_context, category_slug)
+
+    if category_slug == "dentists":
+        message = (
+            f"{intro}\n\n"
+            f"Quick clinical-growth check for {merchant_name} in {locality}: {perf_fact}."
+        )
+        if signal_fact:
+            message += f" Also, {signal_fact}."
+        if review_theme and review_theme.get("sentiment") == "neg":
+            message += f" Review theme to watch: {review_theme.get('theme')} showed up {review_theme.get('occurrences_30d', 0)} times."
+        message += "\n\nWould you like a 2-step fix for calls this week?"
+        return message, "learn_more"
+
+    if category_slug == "salons":
+        message = (
+            f"{intro}\n\n"
+            f"Quick one for {merchant_name}: {perf_fact}."
+        )
+        if active_offer:
+            message += f" Your active hook \"{active_offer.get('title')}\" is a strong front-door offer."
+        if signal_fact:
+            message += f" Right now, {signal_fact}."
+        message += "\n\nWant one campaign idea you can post today?"
+        return message, "campaign_idea"
+
+    if category_slug == "restaurants":
+        message = (
+            f"{intro}\n\n"
+            f"Operator view for {merchant_name}: {perf_fact}."
+        )
+        if review_theme:
+            message += f" The biggest review theme right now is {review_theme.get('theme')} ({review_theme.get('occurrences_30d', 0)} mentions)."
+        message += "\n\nWant a low-lift offer for this weeknight window?"
+        return message, "offer_idea"
+
+    if category_slug == "gyms":
+        message = (
+            f"{intro}\n\n"
+            f"Quick fitness-business read: {perf_fact}."
+        )
+        if signal_fact:
+            message += f" Also, {signal_fact}."
+        message += "\n\nWant a retention-first move for this week?"
+        return message, "retention_idea"
+
+    if category_slug == "pharmacies":
+        message = (
+            f"{intro}\n\n"
+            f"Quick pharmacy check: {perf_fact}."
+        )
+        if review_theme:
+            message += f" Customer feedback is clustering around {review_theme.get('theme')}."
+        if signal_fact:
+            message += f" Also, {signal_fact}."
+        message += "\n\nWant one precise refill or shelf action for this week?"
+        return message, "next_step"
+
+    return f"{intro}\n\nWe'd love to help you grow. What's your biggest challenge this week?", "open_ended"
+
+
+def build_goal_followup(merchant_context: Optional[Dict[str, Any]], goal: str) -> str:
+    merchant_context = merchant_context or {}
+    category_slug = merchant_context.get("category_slug", "")
+    locality = merchant_context.get("identity", {}).get("locality", "your locality")
+    active_offer = first_active_offer(merchant_context)
+
+    if goal == "bookings":
+        if category_slug == "dentists":
+            return f"Done. Start with a high-intent front-door offer like Dental Cleaning @ ₹299 and refresh one GBP post this week for {locality}. Want me to draft that post next?"
+        if category_slug == "salons":
+            return f"Done. Push one clear entry offer and one slot-filler post for {locality}. Want a ready-to-publish caption next?"
+        if category_slug == "restaurants":
+            return f"Done. Use a low-friction weekday combo instead of a blanket discount in {locality}. Want me to draft the combo now?"
+        if category_slug == "gyms":
+            return f"Done. Lead with a trial-first hook and one trainer-led transformation post for {locality}. Want the exact copy next?"
+        if category_slug == "pharmacies":
+            return f"Done. Use refill reminders plus home-delivery visibility to lift repeat orders in {locality}. Want a WhatsApp template next?"
+        return "Done. Start with one conversion-focused offer and one fresh post this week. Want the draft next?"
+
+    if goal == "ratings":
+        return "Done. Focus on fast review replies, fix the top complaint pattern, and ask happy customers for fresh reviews within 24 hours. Want a reply template next?"
+
+    if goal == "insights":
+        active_offer_text = f" Active offer to anchor from: {active_offer.get('title')}." if active_offer else ""
+        return f"Done. We'll start with one segment, one trigger, and one offer so the next campaign is measurable.{active_offer_text} Want the draft plan now?"
+
+    return "Done. I can turn that goal into a concrete next step. Want the draft now?"
+
 # ============================================================================
 # Core Composition Logic
 # ============================================================================
@@ -232,60 +475,187 @@ def compose_message(merchant_context: Dict, category_context: Dict,
     merchant_id = merchant_context.get("merchant_id")
     category_slug = merchant_context.get("category_slug")
     merchant_name = merchant_context.get("identity", {}).get("name", "Partner")
-    
+    locality = merchant_context.get("identity", {}).get("locality", "your area")
+    perf = merchant_context.get("performance", {})
+    peer = get_peer_stats(category_context)
+    trigger_id = trigger.get("id") if trigger else None
+    trigger_kind = trigger.get("kind") if trigger else None
+    payload = trigger.get("payload", {}) if trigger else {}
+    intro = category_salutation(merchant_context, category_slug)
     message_body = ""
     cta = "open_ended"
-    trigger_id = trigger.get("id") if trigger else None
-    
-    # Route by trigger type
-    if trigger and trigger.get("kind") == "research_digest":
-        # Research digest - share clinical insight
-        payload = trigger.get("payload", {})
-        top_item = payload.get("top_item_id")
-        
-        # Load digest item from category
-        digest_item = None
-        if category_slug in context_store.categories:
-            category = context_store.categories[category_slug]
-            for item in category.get("digest", []):
-                if item.get("id") == top_item:
-                    digest_item = item
-                    break
-        
+
+    if trigger_kind in ["research_digest", "regulation_change", "cde_opportunity"]:
+        item_id = payload.get("top_item_id") or payload.get("digest_item_id")
+        digest_item = get_digest_item(category_context, item_id) if item_id else None
         if digest_item:
-            title = digest_item.get("title", "New clinical insight")
-            source = digest_item.get("source", "industry research")
-            message_body = f"Hi {merchant_name},\n\n{title}\n\nSource: {source}\n\nWould you like to use this insight in your practice?"
-            cta = "learn_more"
+            action_line = digest_item.get("actionable", "Worth reviewing this week.")
+            source = digest_item.get("source", "industry update")
+            deadline = payload.get("deadline_iso")
+            deadline_line = f" Deadline: {deadline}." if deadline else ""
+            message_body = (
+                f"{intro}\n\n"
+                f"{digest_item.get('title')}.\n"
+                f"Source: {source}.{deadline_line}\n"
+                f"Why now for {merchant_name}: {action_line}.\n\n"
+                f"Want me to turn this into a merchant-facing next step?"
+            )
         else:
-            message_body = f"Hi {merchant_name}, we found a relevant clinical update from this week's research. Would you like to hear more?"
-    
-    elif trigger and trigger.get("kind") == "offer_suggestion":
-        # Service+price offer - highly engaging for Indian merchants
-        payload = trigger.get("payload", {})
+            message_body = f"{intro}\n\nThere is a fresh {category_voice_label(category_slug)} update relevant to {merchant_name}. Want the short version?"
+        cta = "learn_more"
+
+    elif trigger_kind == "offer_suggestion":
         service = payload.get("service", "Service")
         price = payload.get("price", "₹299")
-        message_body = f"Hi {merchant_name},\n\n{service} @ {price} is resonating well in your area.\n\nWould you like to activate this?"
+        views = perf.get("views")
+        ctr = perf.get("ctr")
+        message_body = (
+            f"{intro}\n\n"
+            f"{service} @ {price} is a good fit for {locality} right now."
+        )
+        if views is not None and ctr is not None:
+            message_body += f" You already have {views} views in 30 days, so a sharper conversion hook matters more than extra reach."
+        message_body += "\n\nWant me to activate this as your next lead offer?"
         cta = "activate_offer"
-    
-    elif trigger and trigger.get("kind") == "customer_question":
-        # Customer asking about merchant
-        payload = trigger.get("payload", {})
+
+    elif trigger_kind == "customer_question":
         question = payload.get("question", "How can we help?")
         customer_name = payload.get("customer_name", "A customer")
-        message_body = f"Hi {merchant_name},\n\n{customer_name} just asked: {question}\n\nWould you like to reply?"
+        message_body = (
+            f"{intro}\n\n"
+            f"{customer_name} asked: \"{question}\""
+            f"\n\nWould you like a quick reply drafted in your tone?"
+        )
         cta = "reply_customer"
-    
-    else:
-        # Default: engagement nudge
-        recent_signal = merchant_context.get("signals", [])[0] if merchant_context.get("signals") else None
-        if recent_signal == "stale_posts:22d":
-            message_body = f"Hi {merchant_name},\n\nYour last post was 22 days ago. Fresh posts drive more engagement.\n\nWhat's happening at your business this week?"
-        elif recent_signal == "ctr_below_peer_median":
-            message_body = f"Hi {merchant_name},\n\nYour click-through rate is below peers in {merchant_context.get('identity', {}).get('locality', 'your area')}.\n\nLet's fix that together."
+
+    elif trigger_kind in ["perf_dip", "seasonal_perf_dip"]:
+        metric = payload.get("metric", "performance")
+        delta_pct = payload.get("delta_pct")
+        baseline = payload.get("vs_baseline")
+        seasonal_note = payload.get("season_note")
+        message_body = (
+            f"{intro}\n\n"
+            f"{metric.capitalize()} are down {format_delta(delta_pct)} in the last {payload.get('window', '7d')} for {merchant_name}."
+        )
+        if baseline is not None:
+            message_body += f" Baseline was {baseline}."
+        if seasonal_note:
+            message_body += f" Context: {seasonal_note.replace('_', ' ')}."
+        message_body += f" In {locality}, peer median CTR is {format_pct(peer.get('avg_ctr'), 1)}."
+        message_body += "\n\nWant the fastest fix for this week's dip?"
+        cta = "fix_dip"
+
+    elif trigger_kind == "renewal_due":
+        message_body = (
+            f"{intro}\n\n"
+            f"Your {payload.get('plan', 'plan')} renews in {payload.get('days_remaining', '?')} days."
+            f" Current 30-day performance: {perf.get('views', '?')} views, {perf.get('calls', '?')} calls, {perf.get('leads', '?')} leads."
+            f"\n\nWant a quick ROI recap before you renew?"
+        )
+        cta = "renewal_review"
+
+    elif trigger_kind in ["festival_upcoming", "ipl_match_today", "category_seasonal"]:
+        if trigger_kind == "festival_upcoming":
+            message_body = (
+                f"{intro}\n\n"
+                f"{payload.get('festival', 'Festival')} is {payload.get('days_until', '?')} days away on {payload.get('date', '?')}."
+                f" Seasonal beat for {category_context.get('display_name', category_slug)} starts early, so this is the right setup window."
+                f"\n\nWant one timely offer to publish this week?"
+            )
+        elif trigger_kind == "ipl_match_today":
+            message_body = (
+                f"{intro}\n\n"
+                f"{payload.get('match', 'Tonight match')} starts at {payload.get('match_time_iso', '?')}."
+                f" Match-night demand in {payload.get('city', locality)} tends to favor low-friction combos over broad discounts."
+                f"\n\nWant a same-day combo idea for tonight?"
+            )
         else:
-            message_body = f"Hi {merchant_name},\n\nWe'd love to help you grow. What's your biggest challenge this week?"
-    
+            trends = ", ".join(payload.get("trends", [])[:3])
+            message_body = (
+                f"{intro}\n\n"
+                f"{payload.get('season', 'This season').replace('_', ' ')} demand shift: {trends}."
+                f"\n\nWant the one shelf or offer move that fits {merchant_name} best?"
+            )
+        cta = "seasonal_action"
+
+    elif trigger_kind in ["review_theme_emerged", "review_theme_late_delivery"]:
+        message_body = (
+            f"{intro}\n\n"
+            f"Review theme alert: {payload.get('theme', 'feedback issue')} appeared {payload.get('occurrences_30d', '?')} times in 30 days."
+            f" Common complaint: \"{payload.get('common_quote', 'customer friction is increasing')}\"."
+            f"\n\nWant a reply + ops fix you can use today?"
+        )
+        cta = "fix_reviews"
+
+    elif trigger_kind in ["active_planning_intent", "curious_ask_due"]:
+        intent_topic = payload.get("intent_topic") or payload.get("ask_template", "this idea")
+        last_message = payload.get("merchant_last_message")
+        message_body = (
+            f"{intro}\n\n"
+            f"You already showed intent on {intent_topic.replace('_', ' ')}."
+        )
+        if last_message:
+            message_body += f" Your last message was: \"{last_message}\"."
+        message_body += "\n\nWant me to draft the first version now?"
+        cta = "draft_now"
+
+    elif trigger_kind in ["supply_alert", "gbp_unverified", "winback_eligible", "dormant_with_vera", "competitor_opened", "milestone_reached", "perf_spike"]:
+        if trigger_kind == "supply_alert":
+            message_body = (
+                f"{intro}\n\n"
+                f"Supply alert: {payload.get('molecule', 'a product')} batches {', '.join(payload.get('affected_batches', [])[:2])} need review."
+                f" Manufacturer: {payload.get('manufacturer', 'listed in alert')}."
+                f"\n\nWant the safest customer-communication step first?"
+            )
+            cta = "safety_action"
+        elif trigger_kind == "gbp_unverified":
+            message_body = (
+                f"{intro}\n\n"
+                f"Your profile is still unverified. Similar merchants typically gain around {format_pct(payload.get('estimated_uplift_pct'), 0)} more visibility after verification."
+                f"\n\nWant the fastest verification path for this profile?"
+            )
+            cta = "verify_now"
+        elif trigger_kind == "winback_eligible":
+            message_body = (
+                f"{intro}\n\n"
+                f"You've been inactive for {payload.get('days_since_expiry', '?')} days and performance is down {format_delta(payload.get('perf_dip_pct'))}."
+                f" Since expiry, {payload.get('lapsed_customers_added_since_expiry', '?')} more customers have slipped into lapsed status."
+                f"\n\nWant a win-back offer that feels low-risk?"
+            )
+            cta = "winback_offer"
+        elif trigger_kind == "dormant_with_vera":
+            message_body = (
+                f"{intro}\n\n"
+                f"It's been {payload.get('days_since_last_merchant_message', '?')} days since the last Vera conversation about {payload.get('last_topic', 'growth')}."
+                f"\n\nShould we restart with one useful, low-lift idea?"
+            )
+            cta = "restart"
+        elif trigger_kind == "competitor_opened":
+            message_body = (
+                f"{intro}\n\n"
+                f"{payload.get('competitor_name', 'A competitor')} opened {payload.get('distance_km', '?')} km away and launched {payload.get('their_offer', 'a sharper offer')}."
+                f"\n\nWant a response that protects margin instead of racing to the bottom?"
+            )
+            cta = "competitive_response"
+        elif trigger_kind == "milestone_reached":
+            message_body = (
+                f"{intro}\n\n"
+                f"You're at {payload.get('value_now', '?')} {payload.get('metric', 'units')} and closing in on {payload.get('milestone_value', '?')}."
+                f"\n\nWant a quick nudge to cross that milestone faster?"
+            )
+            cta = "milestone_push"
+        else:
+            message_body = (
+                f"{intro}\n\n"
+                f"{payload.get('metric', 'Performance').capitalize()} are up {format_delta(payload.get('delta_pct'))} in the last {payload.get('window', '7d')}."
+                f" Likely driver: {payload.get('likely_driver', 'recent activity').replace('_', ' ')}."
+                f"\n\nWant to double down while the momentum is live?"
+            )
+            cta = "double_down"
+
+    else:
+        message_body, cta = build_default_message(merchant_context, category_context)
+
     return {
         "conversation_id": f"conv_{hashlib.md5(f'{merchant_id}_{datetime.utcnow().isoformat()}'.encode()).hexdigest()[:8]}",
         "merchant_id": merchant_id,
@@ -517,6 +887,7 @@ def reply():
         message_body = get_reply_text(data)
         sender = get_sender_role(data)
         merchant_id = str(data.get("merchant_id") or "unknown_merchant")
+        merchant_context = context_store.merchants.get(merchant_id, {})
         
         if not conversation_id:
             return jsonify({
@@ -572,34 +943,34 @@ def reply():
             elif is_commitment_signal(message_body):
                 merchant_state["auto_reply_count"] = 0
                 response_body = (
-                    "Done. Next, reply with 1 for more bookings, 2 for higher ratings, "
-                    "or 3 for better customer insights, and I'll tailor the plan."
+                    "Done. Reply with 1 for more bookings, 2 for higher ratings, "
+                    "or 3 for better customer insights, and I'll tailor the next move."
                 )
                 cta = "action_required"
                 action = "send"
             elif "help" in message_body.lower() or "how" in message_body.lower():
                 merchant_state["auto_reply_count"] = 0
-                response_body = "Happy to help. Tell me whether you want help with offers, ratings, or profile optimization."
+                response_body = "Happy to help. Tell me whether you want help with offers, ratings, profile visibility, or customer retention."
                 cta = "open_ended"
                 action = "send"
             elif "1" == message_body.strip():
                 merchant_state["auto_reply_count"] = 0
-                response_body = "Done. Start with a time-bound offer this week and refresh your top post today. Want me to draft the offer copy next?"
+                response_body = build_goal_followup(merchant_context, "bookings")
                 cta = "proceed"
                 action = "send"
             elif "2" == message_body.strip():
                 merchant_state["auto_reply_count"] = 0
-                response_body = "Done. Let's focus on recent-review replies and one service highlight. Want a ready-to-send reply template next?"
+                response_body = build_goal_followup(merchant_context, "ratings")
                 cta = "proceed"
                 action = "send"
             elif "3" == message_body.strip():
                 merchant_state["auto_reply_count"] = 0
-                response_body = "Done. We'll start with one audience segment and one campaign idea. Want the draft plan now?"
+                response_body = build_goal_followup(merchant_context, "insights")
                 cta = "proceed"
                 action = "send"
             elif "join" in message_body.lower() or "interested" in message_body.lower():
                 merchant_state["auto_reply_count"] = 0
-                response_body = "Done. Next, confirm your goal: more bookings, higher ratings, or better customer insights."
+                response_body = "Done. Next, confirm the outcome you want first: more bookings, higher ratings, or better customer insights."
                 cta = "skip"
                 action = "send"
             else:
