@@ -16,5 +16,5 @@ EXPOSE 5000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD python -c "import requests; requests.get('http://localhost:5000/v1/healthz')"
 
-# Run application
-CMD ["gunicorn", "--workers", "2", "--threads", "2", "--worker-class", "gthread", "--bind", "0.0.0.0:5000", "vera_bot:app"]
+# Run a single worker so in-memory challenge state stays consistent on Render.
+CMD ["gunicorn", "--workers", "1", "--threads", "2", "--worker-class", "gthread", "--bind", "0.0.0.0:5000", "vera_bot:app"]

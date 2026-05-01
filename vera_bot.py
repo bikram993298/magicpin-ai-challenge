@@ -11,12 +11,10 @@ Endpoints:
 - POST /v1/reply - handle incoming messages
 """
 
-import json
 import os
-from datetime import datetime, timedelta
-from dataclasses import dataclass, asdict
+from datetime import datetime
+from dataclasses import dataclass
 from typing import Optional, Dict, Any, List
-from pathlib import Path
 import hashlib
 
 from flask import Flask, request, jsonify
@@ -62,6 +60,44 @@ class ContextStore:
 # Global state
 context_store = ContextStore()
 start_time = datetime.utcnow()
+
+TEAM_NAME = os.getenv("TEAM_NAME", "Bikram")
+TEAM_MEMBERS = [
+    member.strip()
+    for member in os.getenv("TEAM_MEMBERS", "Bikram Barman").split(",")
+    if member.strip()
+]
+MODEL_NAME = os.getenv("MODEL", "deterministic-rules")
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "your-email@example.com")
+APPROACH = os.getenv(
+    "APPROACH",
+    "Deterministic composition with context-aware routing",
+)
+APP_VERSION = os.getenv("APP_VERSION", "1.0.1")
+
+
+def parse_json_body() -> tuple[Optional[Dict[str, Any]], Optional[tuple]]:
+    """Parse a JSON body and return a Flask-style error tuple on invalid input."""
+    data = request.get_json(silent=True)
+    if data is None:
+        return None, (
+            jsonify({
+                "accepted": False,
+                "reason": "invalid_json",
+                "details": "Request body must be valid JSON."
+            }),
+            400,
+        )
+    if not isinstance(data, dict):
+        return None, (
+            jsonify({
+                "accepted": False,
+                "reason": "invalid_payload",
+                "details": "Top-level JSON body must be an object."
+            }),
+            400,
+        )
+    return data, None
 
 # ============================================================================
 # Core Composition Logic
@@ -171,12 +207,12 @@ def healthz():
 def metadata():
     """Return bot metadata"""
     return jsonify({
-        "team_name": "Vera Bot Team",
-        "team_members": ["Team"],
-        "model": "claude-opus-4-7",
-        "approach": "Deterministic composition with context-aware routing: trigger type → service+price offers for Indian merchants + clinical research for verticals",
-        "contact_email": "team@example.com",
-        "version": "1.0.0",
+        "team_name": TEAM_NAME,
+        "team_members": TEAM_MEMBERS,
+        "model": MODEL_NAME,
+        "approach": APPROACH,
+        "contact_email": CONTACT_EMAIL,
+        "version": APP_VERSION,
         "submitted_at": datetime.utcnow().isoformat() + "Z",
         "endpoints": ["/v1/healthz", "/v1/metadata", "/v1/context", "/v1/tick", "/v1/reply"]
     }), 200
@@ -185,13 +221,14 @@ def metadata():
 def receive_context():
     """Receive and store context (category, merchant, customer, trigger)"""
     try:
-        data = request.get_json()
+        data, error = parse_json_body()
+        if error:
+            return error
         
         scope = data.get("scope")
         context_id = data.get("context_id")
         version = data.get("version", 1)
         payload = data.get("payload", {})
-        delivered_at = data.get("delivered_at")
         
         # Validation
         if scope not in ["category", "merchant", "customer", "trigger"]:
@@ -257,9 +294,20 @@ def tick():
     - Return list of actions
     """
     try:
-        data = request.get_json()
+        data, error = parse_json_body()
+        if error:
+            error_body, status_code = error
+            return jsonify({"actions": [], **error_body.get_json()}), status_code
         now = data.get("now", datetime.utcnow().isoformat())
         available_triggers = data.get("available_triggers", [])
+
+        if not isinstance(available_triggers, list):
+            return jsonify({
+                "actions": [],
+                "accepted": False,
+                "reason": "invalid_available_triggers",
+                "details": "available_triggers must be an array."
+            }), 400
         
         actions = []
         
@@ -329,15 +377,24 @@ def reply():
     Output: vera's next response
     """
     try:
-        data = request.get_json()
+        data, error = parse_json_body()
+        if error:
+            return error
         conversation_id = data.get("conversation_id")
-        message_body = data.get("body", "")
+        message_body = str(data.get("body", ""))
         sender = data.get("sender", "merchant")  # "merchant" or "customer"
         
         if not conversation_id:
             return jsonify({
                 "accepted": False,
                 "reason": "missing_conversation_id"
+            }), 400
+
+        if sender not in ["merchant", "customer"]:
+            return jsonify({
+                "accepted": False,
+                "reason": "invalid_sender",
+                "details": "sender must be either 'merchant' or 'customer'."
             }), 400
         
         # Find or create conversation
